@@ -1,5 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { HttpError } from "@openhands/typescript-client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import {
+  __resetActiveStoreForTests,
+  setActiveSelection,
+  setRegisteredBackends,
+} from "#/api/backend-registry/active-store";
 import {
   CHILD_CONVERSATION_RESULT_PREFIX,
   LAUNCH_CHILD_CONVERSATION_ACTION_KIND,
@@ -29,6 +35,7 @@ const {
   mockGetCachedAgentServerVersion,
   mockGetSettings,
   mockListMetaProfiles,
+  mockCallCloudProxy,
   mockBatchGetAppConversations,
   mockListAgentProfiles,
   mockListLlmProfiles,
@@ -44,6 +51,7 @@ const {
   mockGetCachedAgentServerVersion: vi.fn(),
   mockGetSettings: vi.fn(),
   mockListMetaProfiles: vi.fn(),
+  mockCallCloudProxy: vi.fn(),
   mockBatchGetAppConversations: vi.fn(),
   mockListAgentProfiles: vi.fn(),
   mockListLlmProfiles: vi.fn(),
@@ -97,6 +105,8 @@ vi.mock("#/api/cloud/conversation-service.api", () => ({
   getCloudAppConversationStartTask: mockGetCloudStartTask,
   pickCloudBackendForLaunch: mockPickCloudBackend,
 }));
+
+vi.mock("#/api/cloud/proxy", () => ({ callCloudProxy: mockCallCloudProxy }));
 
 vi.mock("#/api/agent-server-compatibility", () => ({
   getCachedAgentServerVersion: mockGetCachedAgentServerVersion,
@@ -193,6 +203,9 @@ describe("handleLaunchChildConversationAction", () => {
     mockListMetaProfiles.mockResolvedValue({
       meta_profiles: [],
       active_meta_profile: null,
+    });
+    mockCallCloudProxy.mockResolvedValue({
+      run_router_at_conversation_start: false,
     });
     mockBatchGetAppConversations.mockResolvedValue([]);
     getQueryClient().clear();
@@ -627,56 +640,123 @@ describe("handleLaunchChildConversationAction", () => {
       });
     });
 
-    it("skips the meta-profiles fetch and launch additions when the router toggle is off", async () => {
-      mockCreateCloudAppConversation.mockResolvedValue({
-        id: "start-task-id",
-        app_conversation_id: "cloud-child-id",
-        status: "READY",
+    describe("starting through the Model Router", () => {
+      const ROUTER = { meta_profiles: [], active_meta_profile: "router" };
+      let cloud: Record<string, unknown>;
+
+      const launchChild = async () => {
+        await handleLaunchChildConversationAction(
+          action({ target: "cloud" }),
+          PARENT_ID,
+          nextToolCallId(),
+        );
+        return mockCreateCloudAppConversation.mock.calls[0]?.[0];
+      };
+      const routedRequest = expect.objectContaining({
+        agent_launch_additions: {
+          system_message_suffix_append: expect.stringContaining(
+            "route_task_to_model",
+          ),
+        },
+      });
+      const cloudRequests = () =>
+        mockCallCloudProxy.mock.calls.map(([request]) => request.path);
+
+      beforeEach(() => {
+        // The API key acts in one organization while the user has another one
+        // selected, so reading the wrong one is a 403 as on the real Cloud.
+        cloud = {
+          "/api/v1/settings": { run_router_at_conversation_start: true },
+          "/api/keys/current": { org_id: "org-of-key" },
+          "/api/organizations": { items: [], current_org_id: "org-selected" },
+          "/api/organizations/org-of-key/meta-profiles": ROUTER,
+        };
+        mockCallCloudProxy.mockImplementation(async ({ path }) => {
+          const response = cloud[path] ?? new HttpError(403, "Forbidden");
+          if (response instanceof Error) throw response;
+          return response;
+        });
+        mockCreateCloudAppConversation.mockResolvedValue({
+          id: "start-task-id",
+          app_conversation_id: "cloud-child-id",
+          status: "READY",
+        });
       });
 
-      await handleLaunchChildConversationAction(
-        action({ target: "cloud" }),
-        PARENT_ID,
-        nextToolCallId(),
-      );
-
-      expect(mockListMetaProfiles).not.toHaveBeenCalled();
-      const [request] = mockCreateCloudAppConversation.mock.calls.at(-1) as [
-        Record<string, unknown>,
-      ];
-      expect(request).not.toHaveProperty("agent_launch_additions");
-    });
-
-    it("stamps the router instruction when the toggle is on and a meta-profile is active", async () => {
-      mockGetSettings.mockResolvedValue({
-        run_router_at_conversation_start: true,
-      });
-      mockListMetaProfiles.mockResolvedValue({
-        meta_profiles: [{ name: "router" }],
-        active_meta_profile: "router",
-      });
-      mockCreateCloudAppConversation.mockResolvedValue({
-        id: "start-task-id",
-        app_conversation_id: "cloud-child-id",
-        status: "READY",
+      afterEach(() => {
+        __resetActiveStoreForTests();
       });
 
-      await handleLaunchChildConversationAction(
-        action({ target: "cloud" }),
-        PARENT_ID,
-        nextToolCallId(),
-      );
+      it("follows the organization the child runs in, not the parent's backend", async () => {
+        // Act
+        const request = await launchChild();
 
-      expect(mockCreateCloudAppConversation).toHaveBeenCalledWith(
-        expect.objectContaining({
-          agent_launch_additions: {
-            system_message_suffix_append: expect.stringContaining(
-              "route_task_to_model",
-            ),
-          },
-        }),
-        cloudBackend,
-      );
+        // Assert
+        expect(request).toEqual(routedRequest);
+        expect(
+          mockCallCloudProxy.mock.calls.every(
+            ([{ backend }]) => backend === cloudBackend,
+          ),
+        ).toBe(true);
+        expect(mockGetSettings).not.toHaveBeenCalled();
+      });
+
+      it("keeps the parent's local router out of a child whose Cloud has it off", async () => {
+        // Arrange
+        mockGetSettings.mockResolvedValue({
+          run_router_at_conversation_start: true,
+        });
+        mockListMetaProfiles.mockResolvedValue(ROUTER);
+        cloud["/api/v1/settings"] = { run_router_at_conversation_start: false };
+
+        // Act
+        const request = await launchChild();
+
+        // Assert
+        expect(request).not.toHaveProperty("agent_launch_additions");
+        expect(cloudRequests()).toEqual(["/api/v1/settings"]);
+      });
+
+      it("uses the user's selected organization for a key that names none", async () => {
+        // Arrange
+        cloud["/api/keys/current"] = new HttpError(400, "Bad Request");
+        cloud["/api/organizations/org-selected/meta-profiles"] = ROUTER;
+
+        // Act & Assert
+        expect(await launchChild()).toEqual(routedRequest);
+      });
+
+      it("uses the active organization when the Cloud backend is active", async () => {
+        // Arrange
+        setRegisteredBackends([cloudBackend]);
+        setActiveSelection({ backendId: cloudBackend.id, orgId: "org-active" });
+        cloud = {
+          "/api/v1/settings": cloud["/api/v1/settings"],
+          "/api/organizations/org-active/meta-profiles": ROUTER,
+        };
+
+        // Act & Assert
+        expect(await launchChild()).toEqual(routedRequest);
+      });
+
+      it.each([
+        "/api/v1/settings",
+        "/api/keys/current",
+        "/api/organizations/org-of-key/meta-profiles",
+      ])("still launches, unrouted, when %s fails", async (path) => {
+        // Arrange
+        delete cloud[path];
+
+        // Act
+        const request = await launchChild();
+
+        // Assert
+        expect(request).not.toHaveProperty("agent_launch_additions");
+        expect(reportedResult()).toMatchObject({
+          status: "launched",
+          conversation_id: "cloud-child-id",
+        });
+      });
     });
 
     // Cloud provisions the sandbox asynchronously and only fills in

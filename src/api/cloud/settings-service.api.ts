@@ -124,7 +124,9 @@ function deriveConversationSettings(
 }
 
 /**
- * Fetch the cloud settings and return them as a `Partial<Settings>`.
+ * Fetch the cloud settings and return them as a `Partial<Settings>`. With no
+ * argument, uses the active cloud backend; pass `backend` explicitly to read
+ * an inactive one.
  *
  * Top-level fields like `provider_tokens_set` are preserved unchanged so
  * the existing `useUserProviders` → `useAppInstallations` →
@@ -132,8 +134,9 @@ function deriveConversationSettings(
  * fires correctly in cloud mode. Nested `agent_settings` /
  * `conversation_settings` are derived for the settings page.
  */
-export async function fetchCloudSettings(): Promise<Partial<Settings>> {
-  const backend = getActiveCloudBackend();
+export async function fetchCloudSettings(
+  backend: Backend = getActiveCloudBackend(),
+): Promise<Partial<Settings>> {
   const flat = await callCloudProxy<CloudSettingsResponse>({
     backend,
     method: "GET",

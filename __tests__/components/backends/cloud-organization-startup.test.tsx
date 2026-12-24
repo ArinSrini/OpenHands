@@ -70,7 +70,7 @@ function CloudSettingsConsumer() {
   const { active } = useActiveBackendContext();
   const settings = useQuery({
     queryKey: ["cloud-settings", active.orgId],
-    queryFn: fetchCloudSettings,
+    queryFn: () => fetchCloudSettings(),
     retry: false,
   });
   return settings.isSuccess ? <span>Workspace ready</span> : null;

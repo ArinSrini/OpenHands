@@ -1,6 +1,7 @@
 import { HttpError } from "@openhands/typescript-client";
 import { getActiveBackend } from "../backend-registry/active-store";
 import type { Backend } from "../backend-registry/types";
+import { activeOrgForBackend } from "./client";
 import { callCloudProxy } from "./proxy";
 import type {
   CloudApiKeyMetadata,
@@ -84,6 +85,24 @@ export async function getCurrentCloudApiKey(
     }
     throw e;
   }
+}
+
+/**
+ * Resolve the organization that requests to `backend` act in: the one selected
+ * in Canvas while the backend is active, otherwise the one its API key resolves
+ * to. `current_org_id` from the org list is not a substitute. It is the
+ * organization the user last selected on the cloud, and a key bound to another
+ * one is refused there (HTTP 403). Only a legacy key, which names no
+ * organization, follows that selection.
+ */
+export async function resolveCloudOrgId(
+  backend: Backend,
+): Promise<string | null> {
+  const activeOrgId = activeOrgForBackend(backend);
+  if (activeOrgId) return activeOrgId;
+
+  const key = await getCurrentCloudApiKey(backend);
+  return key.orgId ?? (await getCloudOrganizations(backend)).currentOrgId;
 }
 
 /**

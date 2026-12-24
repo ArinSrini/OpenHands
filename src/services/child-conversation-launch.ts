@@ -20,8 +20,10 @@ import { buildRouterAtStartSystemSuffix } from "#/api/agent-server-adapter";
 import { getActiveBackend } from "#/api/backend-registry/active-store";
 import { launchConversation } from "#/hooks/mutation/resolve-conversation-launch";
 import { getQueryClient } from "#/query-client-config";
-import SettingsService from "#/api/settings-service/settings-service.api";
-import MetaProfilesService from "#/api/meta-profiles-service/meta-profiles-service.api";
+import { fetchCloudMetaProfiles } from "#/api/cloud/meta-profiles-service.api";
+import { resolveCloudOrgId } from "#/api/cloud/organization-service.api";
+import { fetchCloudSettings } from "#/api/cloud/settings-service.api";
+import { withRetry } from "#/api/with-retry";
 import {
   CHILD_CONVERSATION_ISOLATIONS,
   CHILD_CONVERSATION_RESULT_PREFIX,
@@ -377,6 +379,36 @@ async function waitForCloudConversationId(
   return latest;
 }
 
+/**
+ * The router instruction for a Cloud child. The cloud child path bypasses
+ * `createConversation`, so the "Run on first message" toggle is read here (the
+ * local child path reads it inside its own settings fetch). Everything comes
+ * from the Cloud backend and the organization the child runs in: the active
+ * backend is normally the parent's local one, whose router says nothing about
+ * Cloud's.
+ *
+ * The remaining reads are gated on the toggle, so the default-off path issues
+ * no extra request. Fails closed: the instruction is optional, so a failed read
+ * must not cost the user the launch.
+ */
+async function buildCloudRouterAtStartSuffix(
+  backend: Backend,
+): Promise<string | undefined> {
+  try {
+    const settings = await withRetry(() => fetchCloudSettings(backend));
+    if (!settings.run_router_at_conversation_start) return undefined;
+
+    const orgId = await resolveCloudOrgId(backend);
+    const metaProfiles = await fetchCloudMetaProfiles({ backend, orgId });
+    return buildRouterAtStartSystemSuffix(
+      true,
+      !!metaProfiles.active_meta_profile,
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 async function launchCloudChild(
   params: ValidatedParams,
   parentConversationId: string,
@@ -390,21 +422,7 @@ async function launchCloudChild(
   }
 
   const parentMetadata = getStoredConversationMetadata(parentConversationId);
-  // The cloud child path bypasses `createConversation`, so read the
-  // "Run on first message" toggle here to stamp the router instruction
-  // onto the launch additions (the local child path reads it inside its own
-  // settings fetch via the encrypted-settings builder). The meta-profiles
-  // fetch is gated on the toggle so the default-off path issues no extra
-  // request; when on, the suffix is only emitted if a router is actually
-  // attached — failing closed if the endpoint is unreachable.
-  const cloudSettings = await SettingsService.getSettings();
-  const cloudMetaProfiles = cloudSettings.run_router_at_conversation_start
-    ? await MetaProfilesService.listMetaProfiles().catch(() => null)
-    : null;
-  const routerAtStartSuffix = buildRouterAtStartSystemSuffix(
-    cloudSettings.run_router_at_conversation_start,
-    !!cloudMetaProfiles?.active_meta_profile,
-  );
+  const routerAtStartSuffix = await buildCloudRouterAtStartSuffix(backend);
   const startTask = await createCloudAppConversation(
     {
       initial_message: {

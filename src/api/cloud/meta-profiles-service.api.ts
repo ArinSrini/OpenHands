@@ -9,8 +9,14 @@ import type {
 } from "../meta-profiles-service/meta-profiles-service.api";
 import { callCloudProxy } from "./proxy";
 
-function cloudMetaProfilesTarget(): { backend: Backend; base: string } {
-  const { backend, orgId } = getActiveBackend();
+interface CloudMetaProfilesScope {
+  backend: Backend;
+  orgId: string | null;
+}
+
+function cloudMetaProfilesTarget(
+  { backend, orgId }: CloudMetaProfilesScope = getActiveBackend(),
+): { backend: Backend; base: string } {
   if (backend.kind !== "cloud" || !orgId) {
     throw new Error(
       "Cloud Model Router settings require an organization-bound backend.",
@@ -22,12 +28,16 @@ function cloudMetaProfilesTarget(): { backend: Backend; base: string } {
   };
 }
 
-export async function fetchCloudMetaProfiles(): Promise<MetaProfileListResponse> {
-  const { backend, base } = cloudMetaProfilesTarget();
+/** Defaults to the active backend and organization, like the calls below. */
+export async function fetchCloudMetaProfiles(
+  scope?: CloudMetaProfilesScope,
+): Promise<MetaProfileListResponse> {
+  const { backend, base } = cloudMetaProfilesTarget(scope);
   return callCloudProxy<MetaProfileListResponse>({
     backend,
     method: "GET",
     path: base,
+    ...(scope ? { orgId: scope.orgId } : {}),
   });
 }
 
